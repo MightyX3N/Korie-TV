@@ -1,0 +1,53 @@
+# Builds Korie TV and publishes it as a GitHub release whenever the VERSION file changes on main,
+# then points update.json at it (Korie's store tile reads it).
+# The signing key is the repository secret KORIE_KEYSTORE_B64: Korie's own keystore (base64), so
+# Korie TV is signed like Korie and Korie can install and update it.
+name: Release
+on:
+  push:
+    branches: [main]
+    paths: [VERSION]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Signing key
+        env:
+          KEY: ${{ secrets.KORIE_KEYSTORE_B64 }}
+        run: |
+          [ -n "$KEY" ] || { echo "Add the repository secret KORIE_KEYSTORE_B64 first." >&2; exit 1; }
+          echo "$KEY" | base64 -d > "$RUNNER_TEMP/korie.keystore"
+      - name: Build
+        run: |
+          V=$(sed -n 1p VERSION)
+          export JELLYFIN_VERSION="$V" KEYSTORE_FILE="$RUNNER_TEMP/korie.keystore" KEYSTORE_PASSWORD=android SIGNING_KEY_ALIAS=debug SIGNING_KEY_PASSWORD=android
+          ./gradlew assembleRelease
+          cp app/build/outputs/apk/release/*.apk korie-tv.apk
+          # Signed with Korie's key, as Korie expects.
+          SIGNER=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner
+          "$SIGNER" verify --print-certs korie-tv.apk | grep -q "3f00d6ac843d9ef05a46f0526aaffa4e64d682f1966ef44c723648fa4348ea47" \
+            || { echo "korie-tv.apk is not signed with Korie's key" >&2; exit 1; }
+          CODE=$("$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/aapt2" dump badging korie-tv.apk | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p")
+          echo "V=$V" >> "$GITHUB_ENV"
+          echo "CODE=$CODE" >> "$GITHUB_ENV"
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v$V" korie-tv.apk --title "Korie TV $V" --notes "Korie TV $V"
+      - name: Offer the update
+        run: |
+          printf '{\n  "version": "%s",\n  "code": %s,\n  "apk": "https://github.com/%s/releases/download/v%s/korie-tv.apk"\n}\n' "$V" "$CODE" "$GITHUB_REPOSITORY" "$V" > update.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add update.json
+          git commit -m "update.json: Korie TV $V"
+          git push
